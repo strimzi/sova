@@ -20,6 +20,7 @@ import org.slf4j.LoggerFactory;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 
+import io.strimzi.sova.config.Shard;
 import io.strimzi.sova.config.SovaConfig;
 import io.strimzi.sova.metrics.collectors.BrokerCollector.BrokerData;
 import io.strimzi.sova.metrics.collectors.ConsumerGroupCollector.ConsumerGroupData;
@@ -47,6 +48,7 @@ public class MetricsCollector {
     private final Admin admin;
     private final MetricsRegistry registry;
     private final SovaConfig config;
+    private final Shard shard;
 
     /**
      * Constructs a collector with the given dependencies.
@@ -59,6 +61,7 @@ public class MetricsCollector {
         this.admin = admin;
         this.registry = registry;
         this.config = config;
+        this.shard = config.getShard();
     }
 
     /**
@@ -135,7 +138,8 @@ public class MetricsCollector {
         // shutdown, never races a thread left over from this one.
         try (ExecutorService branches = Executors.newVirtualThreadPerTaskExecutor()) {
             try {
-                Future<BrokerData> broker = branches.submit(() -> BrokerCollector.collect(admin));
+                Future<BrokerData> broker = branches.submit(() -> shard.ownsBrokerMetrics()
+                    ? BrokerCollector.collect(admin) : BrokerData.NONE);
                 Future<TopicData> topics =
                     branches.submit(() -> TopicCollector.collect(admin, config));
                 Future<ConsumerGroupData> groups =
@@ -154,11 +158,9 @@ public class MetricsCollector {
             }
         }
 
-        ConsumerGroupData cgData = ConsumerGroupCollector.computeLag(
-            groupData,
-            topic -> CollectorUtils.matches(topic, config.getTopicPattern(),
-                config.getTopicExcludePattern()),
-            topicData);
+        // On a sharded instance the committed offsets are already limited to this shard's topics,
+        // so every high-water mark lag needs is in topicData.
+        ConsumerGroupData cgData = ConsumerGroupCollector.computeLag(groupData, this::reportsTopic, topicData);
 
         registry.update(
             new MetricSnapshot(
@@ -179,10 +181,14 @@ public class MetricsCollector {
 
         long durationMs = (System.nanoTime() - startNs) / 1_000_000;
         LOGGER.debug("Collection cycle complete in {} ms: {} brokers, {} topics, {} partitions, {} groups",
-            durationMs, brokerData.brokerCount(), topicData.topicPartitionCounts()
+            durationMs, brokerData.addresses().size(), topicData.topicPartitionCounts()
                 .size(),
             topicData.partitions()
-                .size(), groupData.members()
+                .size(), cgData.members()
                 .size());
+    }
+
+    private boolean reportsTopic(String topic) {
+        return CollectorUtils.matches(topic, config.getTopicPattern(), config.getTopicExcludePattern());
     }
 }

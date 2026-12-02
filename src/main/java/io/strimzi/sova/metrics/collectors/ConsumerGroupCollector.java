@@ -25,6 +25,7 @@ import org.apache.kafka.common.TopicPartition;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import io.strimzi.sova.config.Shard;
 import io.strimzi.sova.config.SovaConfig;
 import io.strimzi.sova.metrics.MetricSnapshot.ConsumerGroupStateKey;
 import io.strimzi.sova.metrics.MetricSnapshot.ConsumerGroupTopicKey;
@@ -53,7 +54,8 @@ final class ConsumerGroupCollector {
      *
      * @param members           member counts per group
      * @param states            state presence map
-     * @param committedOffsets  committed offsets per group, exactly as the broker reported them;
+     * @param committedOffsets  committed offsets per group, exactly as the broker reported them
+     *                          but, on a sharded instance, only those on this shard's topics;
      *                          empty once lag has been computed
      * @param currentOffsets    committed offsets per group+topic+partition
      * @param currentOffsetSums sum of committed offsets per group+topic
@@ -139,9 +141,16 @@ final class ConsumerGroupCollector {
     /**
      * Lists, describes, and fetches committed offsets for the filtered consumer groups.
      *
+     * <p>On a sharded instance a group's membership and state come from the shard that owns the
+     * group, so only those groups are described. Its committed offsets and lag come from the
+     * shard that owns each topic, which already collects the topic's partition counts and
+     * high-water marks: offsets are fetched for every filtered group and kept only on this
+     * shard's topics.
+     *
      * @param admin  Kafka AdminClient
      * @param config application configuration
-     * @return group membership, state, and committed offsets
+     * @return group membership and state of this shard's groups, and committed offsets on this
+     *         shard's topics
      * @throws ExecutionException   on AdminClient error
      * @throws InterruptedException on thread interrupt
      * @throws CollectionFailedException if listing groups failed on every broker, or if no group
@@ -158,14 +167,18 @@ final class ConsumerGroupCollector {
             return withCommitted(members, states, Map.of());
         }
 
-        // Per-group futures rather than all(): a group deleted between listGroups and
-        // describeConsumerGroups must cost us that group, not the whole cycle.
-        Map<String, ConsumerGroupDescription> descriptions = CollectorUtils.resolveAll(
-                admin.describeConsumerGroups(groupIds).describedGroups(), "consumer group");
-        for (Map.Entry<String, ConsumerGroupDescription> e : descriptions.entrySet()) {
-            members.put(e.getKey(), e.getValue().members().size());
-            states.put(new ConsumerGroupStateKey(
-                    e.getKey(), e.getValue().groupState().toString()), true);
+        Shard shard = config.getShard();
+        List<String> ownedGroupIds = groupIds.stream().filter(shard::owns).toList();
+        if (!ownedGroupIds.isEmpty()) {
+            // Per-group futures rather than all(): a group deleted between listGroups and
+            // describeConsumerGroups must cost us that group, not the whole cycle.
+            Map<String, ConsumerGroupDescription> descriptions = CollectorUtils.resolveAll(
+                    admin.describeConsumerGroups(ownedGroupIds).describedGroups(), "consumer group");
+            for (Map.Entry<String, ConsumerGroupDescription> e : descriptions.entrySet()) {
+                members.put(e.getKey(), e.getValue().members().size());
+                states.put(new ConsumerGroupStateKey(
+                        e.getKey(), e.getValue().groupState().toString()), true);
+            }
         }
 
         Map<String, ListConsumerGroupOffsetsSpec> req = new HashMap<>();
@@ -181,7 +194,33 @@ final class ConsumerGroupCollector {
             futures.put(gid, result.partitionsToOffsetAndMetadata(gid));
         }
 
-        return withCommitted(members, states, CollectorUtils.resolveAll(futures, "committed offsets for group"));
+        Map<String, Map<TopicPartition, OffsetAndMetadata>> committed =
+                CollectorUtils.resolveAll(futures, "committed offsets for group");
+        return withCommitted(members, states, shard.isSharded() ? onOwnedTopics(committed, shard) : committed);
+    }
+
+    /**
+     * @return the committed offsets on topics {@code shard} owns, without the groups left with
+     *         none
+     */
+    private static Map<String, Map<TopicPartition, OffsetAndMetadata>> onOwnedTopics(
+            Map<String, Map<TopicPartition, OffsetAndMetadata>> committed, Shard shard) {
+        // Ownership hashes the name, so it is decided once per topic, not once per partition of
+        // every group.
+        Map<String, Boolean> owned = new HashMap<>();
+        Map<String, Map<TopicPartition, OffsetAndMetadata>> result = new HashMap<>();
+        for (Map.Entry<String, Map<TopicPartition, OffsetAndMetadata>> g : committed.entrySet()) {
+            Map<TopicPartition, OffsetAndMetadata> kept = new HashMap<>();
+            for (Map.Entry<TopicPartition, OffsetAndMetadata> e : g.getValue().entrySet()) {
+                if (owned.computeIfAbsent(e.getKey().topic(), shard::owns)) {
+                    kept.put(e.getKey(), e.getValue());
+                }
+            }
+            if (!kept.isEmpty()) {
+                result.put(g.getKey(), kept);
+            }
+        }
+        return result;
     }
 
     private static ConsumerGroupData withCommitted(Map<String, Integer> members,

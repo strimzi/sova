@@ -35,6 +35,8 @@ public final class SovaConfig {
     private static final String ENV_METRICS_PORT = "STRIMZI_METRICS_PORT";
     private static final String ENV_MANAGEMENT_PORT = "STRIMZI_MANAGEMENT_PORT";
     private static final String ENV_COLLECT_INTERVAL_MS = "STRIMZI_COLLECT_INTERVAL_MS";
+    private static final String ENV_SHARD_COUNT = "STRIMZI_SHARD_COUNT";
+    private static final String ENV_SHARD_INDEX = "STRIMZI_SHARD_INDEX";
 
     // Defaults, shared by the environment constructor and the test constructor.
     private static final String DEFAULT_REGEX = ".*";
@@ -55,11 +57,12 @@ public final class SovaConfig {
      * per-call timeout, so the deadline follows the client when {@code request.timeout.ms} is
      * raised. That value is a Kafka INT, so 5 times it cannot overflow a long.
      *
-     * <p>Why 5: the longest branch makes 4 sequential Admin calls (groups: {@code listGroups},
+     * <p>Why 5: the longest branch makes 4 sequential Admin requests (groups: {@code listGroups},
      * the rare {@code describeCluster}, {@code describeConsumerGroups},
-     * {@code listConsumerGroupOffsets}). Topics make 3 ({@code listTopics},
-     * {@code describeTopics}, then both {@code listOffsets} dispatched together), and the broker
-     * branch makes 1. One more call is added as margin. So a cycle that is slow but healthy,
+     * {@code listConsumerGroupOffsets}). Topics make 4 too ({@code listTopics},
+     * {@code describeTopics}, which is two requests in sequence because the client describes the
+     * cluster first, then both {@code listOffsets} dispatched together), and the broker branch
+     * makes 1. One more is added as margin. So a cycle that is slow but healthy,
      * with every call succeeding just under the timeout, is never cut off.
      *
      * <p>If a collector gains another sequential Admin call, bump this constant.
@@ -122,6 +125,15 @@ public final class SovaConfig {
     private final long collectIntervalMs;
 
     /**
+     * Which slice of the cluster this instance reports when several instances split it.
+     * Env vars: {@code STRIMZI_SHARD_COUNT}, the number of instances (default {@code 1}, no
+     * sharding), and {@code STRIMZI_SHARD_INDEX}, this instance's shard from {@code 0}. The index
+     * is required when the count is greater than 1, because a forgotten index would make every
+     * instance shard 0 and report the same slice.
+     */
+    private final Shard shard;
+
+    /**
      * Effective per-call timeout of the {@code Admin} client, see {@link #getAdminApiTimeoutMs()}.
      */
     private final long adminApiTimeoutMs;
@@ -140,6 +152,7 @@ public final class SovaConfig {
         this.metricsPort = DEFAULT_METRICS_PORT;
         this.managementPort = DEFAULT_MANAGEMENT_PORT;
         this.collectIntervalMs = DEFAULT_COLLECT_INTERVAL_MS;
+        this.shard = Shard.SINGLE;
         this.adminApiTimeoutMs = effectiveAdminApiTimeoutMs(kafkaAdminClientConfiguration);
     }
 
@@ -194,6 +207,33 @@ public final class SovaConfig {
         }
         collectIntervalMs = parsePositiveLongOrThrow(ENV_COLLECT_INTERVAL_MS,
                 getEnv(env, ENV_COLLECT_INTERVAL_MS, String.valueOf(DEFAULT_COLLECT_INTERVAL_MS)));
+        int shardCount = parseShardCountOrThrow(getEnv(env, ENV_SHARD_COUNT, "1"));
+        shard = new Shard(parseShardIndexOrThrow(optionalEnv(env, ENV_SHARD_INDEX), shardCount), shardCount);
+    }
+
+    private static int parseShardCountOrThrow(String value) {
+        long count = parseLongOrThrow(ENV_SHARD_COUNT, value);
+        if (count < 1 || count > Integer.MAX_VALUE) {
+            throw new IllegalStateException("Invalid value in " + ENV_SHARD_COUNT + ": " + value
+                    + " (must be from 1 to " + Integer.MAX_VALUE + ")");
+        }
+        return (int) count;
+    }
+
+    private static int parseShardIndexOrThrow(Optional<String> value, int shardCount) {
+        if (value.isEmpty()) {
+            if (shardCount > 1) {
+                throw new IllegalStateException(ENV_SHARD_INDEX + " must be set when " + ENV_SHARD_COUNT
+                        + " is " + shardCount);
+            }
+            return 0;
+        }
+        long index = parseLongOrThrow(ENV_SHARD_INDEX, value.get());
+        if (index < 0 || index >= shardCount) {
+            throw new IllegalStateException("Invalid value in " + ENV_SHARD_INDEX + ": " + value.get()
+                    + " (must be from 0 to " + ENV_SHARD_COUNT + " - 1 = " + (shardCount - 1) + ")");
+        }
+        return (int) index;
     }
 
     private static void requireBootstrapServers(Properties adminClientConfig) {
@@ -393,6 +433,11 @@ public final class SovaConfig {
         return CYCLE_API_CALLS * adminApiTimeoutMs;
     }
 
+    /** @return which slice of the cluster this instance reports */
+    public Shard getShard() {
+        return shard;
+    }
+
     @Override
     public String toString() {
         return "SovaConfig{" +
@@ -404,6 +449,8 @@ public final class SovaConfig {
             "\n\tmetricsPort=" + metricsPort +
             "\n\tmanagementPort=" + managementPort +
             "\n\tcollectIntervalMs=" + collectIntervalMs +
+            "\n\tshardIndex=" + shard.index() +
+            "\n\tshardCount=" + shard.count() +
             "\n\tadminApiTimeoutMs=" + getAdminApiTimeoutMs() +
             "\n\tcollectTimeoutMs=" + getCollectTimeoutMs() +
             '}';

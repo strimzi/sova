@@ -56,7 +56,8 @@ final class TopicCollector {
     }
 
     /**
-     * Lists, describes, and collects offset data for filtered topics.
+     * Lists, describes, and collects offset data for the topics that match the configured
+     * patterns and belong to this instance's shard.
      *
      * @param admin  Kafka AdminClient
      * @param config application configuration, carrying the compiled topic filters
@@ -73,11 +74,11 @@ final class TopicCollector {
         List<String> filtered = new ArrayList<>();
         for (String topic : allTopics) {
             if (CollectorUtils.matches(topic, config.getTopicPattern(),
-                config.getTopicExcludePattern())) {
+                config.getTopicExcludePattern()) && config.getShard().owns(topic)) {
                 filtered.add(topic);
             }
         }
-        LOGGER.debug("Topics: {} total, {} after filtering", allTopics.size(), filtered.size());
+        LOGGER.debug("Topics: {} total, {} after filtering and sharding", allTopics.size(), filtered.size());
 
         // Per-topic futures rather than allTopicNames(): a topic deleted between listTopics and
         // describeTopics must cost us that topic, not the whole cycle.
