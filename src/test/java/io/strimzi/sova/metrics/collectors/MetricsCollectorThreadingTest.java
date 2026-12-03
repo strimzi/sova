@@ -6,6 +6,7 @@ package io.strimzi.sova.metrics.collectors;
 
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.util.List;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -20,6 +21,7 @@ import io.strimzi.sova.config.SovaConfig;
 import io.strimzi.sova.metrics.MetricsRegistry;
 
 import static io.strimzi.sova.metrics.TestSnapshots.scrape;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -38,7 +40,7 @@ class MetricsCollectorThreadingTest {
     void anErrorInOneCycleDoesNotStopTheSchedule() throws InterruptedException {
         AtomicInteger runs = new AtomicInteger();
         CountDownLatch secondCycleRan = new CountDownLatch(1);
-        MetricsCollector collector = new MetricsCollector(null, new MetricsRegistry(), CONFIG) {
+        MetricsCollector collector = new MetricsCollector((Admin) null, new MetricsRegistry(), CONFIG) {
             @Override
             void collectInternal() {
                 if (runs.incrementAndGet() == 1) {
@@ -66,7 +68,7 @@ class MetricsCollectorThreadingTest {
      */
     @Test
     void anInterruptedCycleRestoresTheInterruptFlag() {
-        MetricsCollector collector = new MetricsCollector(null, new MetricsRegistry(), CONFIG) {
+        MetricsCollector collector = new MetricsCollector((Admin) null, new MetricsRegistry(), CONFIG) {
             @Override
             void collectInternal() throws InterruptedException {
                 throw new InterruptedException("simulated shutdown");
@@ -124,6 +126,14 @@ class MetricsCollectorThreadingTest {
                 "collect() must wait for its branch threads, not just interrupt them");
     }
 
+    @Test
+    void anEmptyAdminPoolIsRejected() {
+        MetricsRegistry registry = new MetricsRegistry();
+        List<Admin> noAdmins = List.of();
+
+        assertThrows(IllegalArgumentException.class, () -> new MetricsCollector(noAdmins, registry, CONFIG));
+    }
+
     /**
      * A cycle that ends without publishing a snapshot counts as one failure and still reports
      * how long it took.
@@ -133,7 +143,7 @@ class MetricsCollectorThreadingTest {
     @Test
     void failedCycleIncrementsFailureCounter() throws IOException {
         MetricsRegistry registry = new MetricsRegistry();
-        MetricsCollector collector = new MetricsCollector(null, registry, CONFIG);
+        MetricsCollector collector = new MetricsCollector((Admin) null, registry, CONFIG);
 
         collector.collect();
         collector.collect();
@@ -149,7 +159,7 @@ class MetricsCollectorThreadingTest {
     @Test
     void successfulCycleDoesNotIncrementFailureCounter() throws IOException {
         MetricsRegistry registry = new MetricsRegistry();
-        MetricsCollector collector = new MetricsCollector(null, registry, CONFIG) {
+        MetricsCollector collector = new MetricsCollector((Admin) null, registry, CONFIG) {
             @Override
             void collectInternal() {
                 // returns normally: a successful cycle
@@ -169,7 +179,7 @@ class MetricsCollectorThreadingTest {
     @Test
     void interruptedCycleIsNotCountedAsFailure() throws IOException {
         MetricsRegistry registry = new MetricsRegistry();
-        MetricsCollector collector = new MetricsCollector(null, registry, CONFIG) {
+        MetricsCollector collector = new MetricsCollector((Admin) null, registry, CONFIG) {
             @Override
             void collectInternal() throws InterruptedException {
                 throw new InterruptedException("simulated shutdown");
